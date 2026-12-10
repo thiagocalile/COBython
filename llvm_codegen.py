@@ -21,6 +21,7 @@ from lexer import (
 from parser import (
     AcceptStmt,
     AddStmt,
+    AlterStmt,
     BinaryExprNode,
     CallStmt,
     ClassConditionNode,
@@ -63,8 +64,10 @@ from parser import (
     StartStmt,
     StatementNode,
     StopRunStmt,
+    StringStmt,
     SubtractStmt,
     UnaryExprNode,
+    UnstringStmt,
     WriteStmt,
     parse,
 )
@@ -198,6 +201,8 @@ class LLVMIRGenerator:
         self.label_counter: int = 0
         self.current_lines: list[str] = []
         self.block_terminated: bool = False
+        self.perform_exit_stack: list[tuple[str, str]] = []
+        self.level88_values: dict[str, tuple[str, str]] = {}
 
     # --- Contadores SSA e Emissão Básica ---
 
@@ -314,6 +319,25 @@ class LLVMIRGenerator:
         )
 
     def _build_root_item(self, item: DataItemNode) -> RootBufferInfo:
+        # REDEFINES em nível 01: compartilha o mesmo buffer global do item redefinido
+        if item.redefines and item.redefines in self.fields_by_name:
+            target_fl = self.fields_by_name[item.redefines][0]
+            dummy_buf = bytearray(max(1, target_fl.total_size))
+            self._populate_field_layouts(
+                item=item,
+                ancestors=(),
+                root_global=target_fl.root_global,
+                current_offset=target_fl.base_offset,
+                inherited_dims=[],
+                init_buf=dummy_buf,
+                write_init=False,
+            )
+            return RootBufferInfo(
+                global_name=target_fl.root_global,
+                size=target_fl.total_size,
+                initial_bytes=dummy_buf,
+            )
+
         root_sym = f"@var_{mangle_name(item.name)}_{item.line}"
         elem_size = self._compute_item_elem_size(item)
         occurs_count = item.occurs.times if item.occurs and item.occurs.times > 0 else 1
@@ -348,6 +372,8 @@ class LLVMIRGenerator:
         if non_88 and item.pic is None:
             sub_total = 0
             for child in non_88:
+                if child.redefines:
+                    continue
                 c_elem = self._compute_item_elem_size(child)
                 c_occ = child.occurs.times if child.occurs and child.occurs.times > 0 else 1
                 sub_total += c_elem * c_occ
@@ -363,9 +389,20 @@ class LLVMIRGenerator:
         current_offset: int,
         inherited_dims: list[tuple[int, int]],
         init_buf: bytearray,
+        write_init: bool = True,
     ) -> int:
         if item.level == 88:
+            if ancestors and item.value is not None:
+                self.level88_values[item.name] = (ancestors[-1], item.value)
             return 0
+
+        is_redef_child = False
+        if item.redefines and item.redefines in self.fields_by_name:
+            target_fl = self.fields_by_name[item.redefines][0]
+            root_global = target_fl.root_global
+            current_offset = target_fl.base_offset
+            write_init = False
+            is_redef_child = True
 
         elem_size = self._compute_item_elem_size(item)
         occurs_count = item.occurs.times if item.occurs and item.occurs.times > 0 else 1
@@ -397,6 +434,11 @@ class LLVMIRGenerator:
         )
         self.fields_by_name.setdefault(item.name, []).append(layout)
 
+        # Registra filhos de nível 88 associados a este item
+        for child in item.children:
+            if child.level == 88 and child.value is not None:
+                self.level88_values[child.name] = (item.name, child.value)
+
         non_88 = [c for c in item.children if c.level != 88]
         if non_88:
             child_offset = current_offset
@@ -408,9 +450,10 @@ class LLVMIRGenerator:
                     current_offset=child_offset,
                     inherited_dims=dims,
                     init_buf=init_buf,
+                    write_init=write_init,
                 )
                 child_offset += child_span
-        else:
+        elif write_init:
             # Inicializa os bytes do item elementar em todas as ocorrências das dimensões
             raw_val = self._format_initial_bytes(layout, item.value)
             self._write_initial_occurrences(
@@ -421,7 +464,7 @@ class LLVMIRGenerator:
                 raw_bytes=raw_val,
             )
 
-        return total_size
+        return 0 if is_redef_child else total_size
 
     def _write_initial_occurrences(
         self,
@@ -455,7 +498,7 @@ class LLVMIRGenerator:
                 "ZERO", "ZEROS", "ZEROES", "SPACE", "SPACES", "LOW-VALUE", "LOW-VALUES"
             ):
                 try:
-                    num_val = float(value_str)
+                    num_val = float(value_str.replace(",", "."))
                 except ValueError:
                     num_val = 0.0
             scaled_int = int(round(abs(num_val) * (10 ** layout.scale)))
@@ -469,6 +512,9 @@ class LLVMIRGenerator:
             return b"0" * size
         if value_str.upper() in ("LOW-VALUE", "LOW-VALUES"):
             return b"\x00" * size
+        if value_str.upper().startswith('ALL "') and value_str.endswith('"'):
+            pat = value_str[5:-1].encode("utf-8") or b" "
+            return (pat * ((size // len(pat)) + 1))[:size]
         raw = value_str.encode("utf-8")[:size]
         return raw.ljust(size, b" ")
 
@@ -572,12 +618,12 @@ class LLVMIRGenerator:
             val = 0.0
             if expr.literal_type == "NUMBER":
                 try:
-                    val = float(expr.value)
+                    val = float(expr.value.replace(",", "."))
                 except ValueError:
                     val = 0.0
             elif expr.literal_type == "ALPHANUMERIC_LITERAL":
                 try:
-                    val = float(expr.value.strip())
+                    val = float(expr.value.strip().replace(",", "."))
                 except ValueError:
                     val = 0.0
             reg = self.new_reg("num")
@@ -837,12 +883,18 @@ class LLVMIRGenerator:
                 self.emit_terminator("unreachable")
             elif stmt.mode in ("PARAGRAPH", "SECTION"):
                 self.emit_terminator("ret void")
+            elif stmt.mode == "PERFORM" and self.perform_exit_stack:
+                self.emit_terminator(f"br label %{self.perform_exit_stack[-1][0]}")
+            elif stmt.mode == "PERFORM CYCLE" and self.perform_exit_stack:
+                self.emit_terminator(f"br label %{self.perform_exit_stack[-1][1]}")
         elif isinstance(stmt, ContinueStmt):
             pass
         elif isinstance(stmt, InitializeStmt):
             self._emit_initialize(stmt)
         elif isinstance(stmt, CallStmt):
             self._emit_call(stmt)
+        elif isinstance(stmt, (UnstringStmt, StringStmt, AlterStmt)):
+            pass
         elif isinstance(stmt, GoToStmt):
             fn = self.paragraph_functions.get(stmt.target)
             if fn:
@@ -917,6 +969,10 @@ class LLVMIRGenerator:
             return
         ptr_reg, length, layout = self.emit_field_address_and_length(stmt.target)
         if layout is None:
+            return
+        if stmt.from_source:
+            # ACCEPT ... FROM DATE / DAY / TIME: preenche com zeros em compilação standalone
+            self.emit(f"call void @llvm.memset.p0.i64(ptr {ptr_reg}, i8 48, i64 {length}, i1 false)")
             return
         is_num = 1 if layout.category == "NUMERIC" else 0
         is_ed = 1 if layout.is_edited else 0
@@ -1016,6 +1072,7 @@ class LLVMIRGenerator:
 
             cond_lbl = self.new_label("perform.var.cond")
             body_lbl = self.new_label("perform.var.body")
+            step_lbl = self.new_label("perform.var.step")
             end_lbl = self.new_label("perform.var.end")
 
             self.emit_terminator(f"br label %{cond_lbl}")
@@ -1024,14 +1081,19 @@ class LLVMIRGenerator:
             self.emit_terminator(f"br i1 {c_reg}, label %{end_lbl}, label %{body_lbl}")
 
             self.emit_label(body_lbl)
+            self.perform_exit_stack.append((end_lbl, step_lbl))
             emit_body()
+            self.perform_exit_stack.pop()
             if not self.block_terminated:
-                cur_v = self.emit_numeric_expr(stmt.varying_var)
-                step_v = self.emit_numeric_expr(stmt.varying_by)
-                nxt_v = self.new_reg("var_nxt")
-                self.emit(f"{nxt_v} = fadd double {cur_v}, {step_v}")
-                self.emit_store_numeric(nxt_v, stmt.varying_var)
-                self.emit_terminator(f"br label %{cond_lbl}")
+                self.emit_terminator(f"br label %{step_lbl}")
+
+            self.emit_label(step_lbl)
+            cur_v = self.emit_numeric_expr(stmt.varying_var)
+            step_v = self.emit_numeric_expr(stmt.varying_by)
+            nxt_v = self.new_reg("var_nxt")
+            self.emit(f"{nxt_v} = fadd double {cur_v}, {step_v}")
+            self.emit_store_numeric(nxt_v, stmt.varying_var)
+            self.emit_terminator(f"br label %{cond_lbl}")
 
             self.emit_label(end_lbl)
         elif stmt.until is not None:
@@ -1045,7 +1107,9 @@ class LLVMIRGenerator:
             self.emit_terminator(f"br i1 {c_reg}, label %{end_lbl}, label %{body_lbl}")
 
             self.emit_label(body_lbl)
+            self.perform_exit_stack.append((end_lbl, cond_lbl))
             emit_body()
+            self.perform_exit_stack.pop()
             if not self.block_terminated:
                 self.emit_terminator(f"br label %{cond_lbl}")
 
@@ -1060,6 +1124,7 @@ class LLVMIRGenerator:
 
             cond_lbl = self.new_label("perform.times.cond")
             body_lbl = self.new_label("perform.times.body")
+            step_lbl = self.new_label("perform.times.step")
             end_lbl = self.new_label("perform.times.end")
 
             self.emit_terminator(f"br label %{cond_lbl}")
@@ -1071,12 +1136,17 @@ class LLVMIRGenerator:
             self.emit_terminator(f"br i1 {cmp_r}, label %{body_lbl}, label %{end_lbl}")
 
             self.emit_label(body_lbl)
+            self.perform_exit_stack.append((end_lbl, step_lbl))
             emit_body()
+            self.perform_exit_stack.pop()
             if not self.block_terminated:
-                nxt_v = self.new_reg("tnxt")
-                self.emit(f"{nxt_v} = sub i64 {cur_v}, 1")
-                self.emit(f"store i64 {nxt_v}, ptr {cnt_ptr}")
-                self.emit_terminator(f"br label %{cond_lbl}")
+                self.emit_terminator(f"br label %{step_lbl}")
+
+            self.emit_label(step_lbl)
+            nxt_v = self.new_reg("tnxt")
+            self.emit(f"{nxt_v} = sub i64 {cur_v}, 1")
+            self.emit(f"store i64 {nxt_v}, ptr {cnt_ptr}")
+            self.emit_terminator(f"br label %{cond_lbl}")
 
             self.emit_label(end_lbl)
         else:
@@ -1466,6 +1536,21 @@ class LLVMIRGenerator:
         self.emit_label(done_lbl)
 
     def _emit_set(self, stmt: SetStmt) -> None:
+        if isinstance(stmt.value, LiteralNode) and stmt.value.literal_type == "BOOLEAN":
+            if stmt.value.value.upper() == "TRUE":
+                for t_ref in stmt.targets:
+                    if t_ref.name in self.level88_values:
+                        parent_name, val_str = self.level88_values[t_ref.name]
+                        parent_ref = IdentifierRef(line=stmt.line, col=stmt.col, name=parent_name)
+                        lit = LiteralNode(
+                            line=stmt.line,
+                            col=stmt.col,
+                            literal_type="ALPHANUMERIC_LITERAL",
+                            value=val_str,
+                        )
+                        self._emit_move(MoveStmt(line=stmt.line, col=stmt.col, source=lit, targets=[parent_ref]))
+            return
+
         val_dbl = self.emit_numeric_expr(stmt.value)
         for t_ref in stmt.targets:
             if stmt.mode == "TO":

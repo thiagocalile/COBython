@@ -94,6 +94,7 @@ class DataItemNode(ASTNode):
     pic: str | None = None
     value: str | None = None
     usage: str | None = None
+    redefines: str | None = None
     occurs: OccursClauseNode | None = None
     children: list[DataItemNode] = field(default_factory=list)
 
@@ -218,6 +219,7 @@ class DisplayStmt(StatementNode):
 @dataclass
 class AcceptStmt(StatementNode):
     target: IdentifierRef | None = None
+    from_source: str | None = None
 
 
 @dataclass
@@ -267,7 +269,34 @@ class InitializeStmt(StatementNode):
 @dataclass
 class CallStmt(StatementNode):
     program: ExprNode | None = None
-    using: list[IdentifierRef] = field(default_factory=list)
+    using: list[ExprNode] = field(default_factory=list)
+    returning: IdentifierRef | None = None
+
+
+@dataclass
+class UnstringStmt(StatementNode):
+    source: ExprNode | None = None
+    delimiters: list[ExprNode] = field(default_factory=list)
+    targets: list[IdentifierRef] = field(default_factory=list)
+    pointer: IdentifierRef | None = None
+    tallying: IdentifierRef | None = None
+    on_overflow: list[StatementNode] = field(default_factory=list)
+    not_on_overflow: list[StatementNode] = field(default_factory=list)
+
+
+@dataclass
+class StringStmt(StatementNode):
+    sources: list[ExprNode] = field(default_factory=list)
+    into: IdentifierRef | None = None
+    pointer: IdentifierRef | None = None
+    on_overflow: list[StatementNode] = field(default_factory=list)
+    not_on_overflow: list[StatementNode] = field(default_factory=list)
+
+
+@dataclass
+class AlterStmt(StatementNode):
+    source_para: str
+    target_para: str
 
 
 @dataclass
@@ -475,6 +504,7 @@ STATEMENT_VERBS = {
     "ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "COMPUTE",
     "EVALUATE", "SEARCH", "SET", "INSPECT",
     "EXIT", "CONTINUE", "GOBACK", "INITIALIZE", "CALL",
+    "UNSTRING", "STRING", "ALTER",
 }
 
 USAGE_KEYWORDS = {
@@ -494,7 +524,7 @@ SCOPE_DELIMITERS = {
     "END-SEARCH", "AT",
     "END-READ", "END-WRITE", "END-START",
     "END-ADD", "END-SUBTRACT", "END-MULTIPLY", "END-DIVIDE", "END-COMPUTE",
-    "END-PERFORM",
+    "END-PERFORM", "END-UNSTRING", "END-STRING", "END-CALL",
     "INVALID", "NOT", "ON", "SIZE",
 }
 
@@ -1016,6 +1046,11 @@ class Parser:
                 key_tok = self.consume_identifier("chave em ALTERNATE RECORD KEY")
                 if key_tok:
                     clauses.append(SelectClauseNode("ALTERNATE_RECORD_KEY", key_tok.value))
+                if self.match_word("WITH"):
+                    self.advance()
+                if self.match_word("DUPLICATES"):
+                    self.advance()
+                    clauses.append(SelectClauseNode("DUPLICATES", "YES"))
             elif self.match_word("FILE", "STATUS"):
                 if self.match_word("FILE"):
                     self.advance()
@@ -1278,6 +1313,7 @@ class Parser:
         pic_str: str | None = None
         val_str: str | None = None
         usage_str: str | None = None
+        redefines_str: str | None = None
         occurs_node: OccursClauseNode | None = None
 
         while not self.at_end() and self.current().type != "DOT":
@@ -1285,7 +1321,12 @@ class Parser:
                 break
             tok = self.current()
 
-            if self.match_word("PIC", "PICTURE"):
+            if self.match_word("REDEFINES"):
+                self.advance()  # REDEFINES
+                red_tok = self.consume_identifier(f"nome da variável redefinida em '{name}'")
+                if red_tok is not None:
+                    redefines_str = red_tok.value
+            elif self.match_word("PIC", "PICTURE"):
                 self.advance()  # PIC / PICTURE
                 if self.match_word("IS"):
                     self.advance()  # IS
@@ -1311,7 +1352,17 @@ class Parser:
                 if self.match_word("IS", "ARE"):
                     self.advance()
                 val_tok = self.current()
-                if val_tok is not None and (
+                if val_tok is not None and val_tok.value == "ALL":
+                    self.advance()  # ALL
+                    lit_tok = self.current()
+                    if lit_tok is not None and (
+                        lit_tok.type in LITERAL_TOKEN_TYPES
+                        or lit_tok.value in FIGURATIVE_CONSTANTS
+                    ):
+                        val_str = f'ALL "{self.advance().value}"'
+                    else:
+                        val_str = "ALL"
+                elif val_tok is not None and (
                     val_tok.type in LITERAL_TOKEN_TYPES
                     or val_tok.value in FIGURATIVE_CONSTANTS
                     or self.is_identifier_token(val_tok)
@@ -1330,18 +1381,55 @@ class Parser:
                         self.error(f"Quantidade inteira inválida em OCCURS: '{num_tok.value}'", num_tok)
                 else:
                     self.error("Esperado número inteiro após cláusula OCCURS", num_tok)
+                if self.match_word("TO"):
+                    self.advance()
+                    if not self.at_end() and self.current().type == "NUMBER":
+                        try:
+                            times = int(self.advance().value)
+                        except ValueError:
+                            pass
                 if self.match_word("TIMES"):
                     self.advance()
                 indexed_by: list[str] = []
-                if self.match_word("INDEXED"):
-                    self.advance()
-                    if self.match_word("BY"):
+                while not self.at_end() and self.match_word("DEPENDING", "ASCENDING", "DESCENDING", "INDEXED"):
+                    if self.match_word("DEPENDING"):
                         self.advance()
-                    while not self.at_end() and self.is_identifier_token(self.current()):
-                        if self.match_word("PIC", "PICTURE", "VALUE", "VALUES", "OCCURS", "USAGE") or self.current().value in USAGE_KEYWORDS:
-                            break
-                        indexed_by.append(self.advance().value)
-                        self.skip_optional_separators()
+                        if self.match_word("ON"):
+                            self.advance()
+                        if not self.at_end() and self.is_identifier_token(self.current()):
+                            self.advance()
+                    elif self.match_word("ASCENDING", "DESCENDING"):
+                        self.advance()
+                        if self.match_word("KEY"):
+                            self.advance()
+                        if self.match_word("IS"):
+                            self.advance()
+                        while not self.at_end() and self.is_identifier_token(self.current()):
+                            if (
+                                self.match_word(
+                                    "PIC", "PICTURE", "VALUE", "VALUES", "OCCURS", "USAGE",
+                                    "REDEFINES", "INDEXED", "ASCENDING", "DESCENDING", "DEPENDING",
+                                )
+                                or self.current().value in USAGE_KEYWORDS
+                            ):
+                                break
+                            self.advance()
+                            self.skip_optional_separators()
+                    elif self.match_word("INDEXED"):
+                        self.advance()
+                        if self.match_word("BY"):
+                            self.advance()
+                        while not self.at_end() and self.is_identifier_token(self.current()):
+                            if (
+                                self.match_word(
+                                    "PIC", "PICTURE", "VALUE", "VALUES", "OCCURS", "USAGE",
+                                    "REDEFINES", "ASCENDING", "DESCENDING", "DEPENDING",
+                                )
+                                or self.current().value in USAGE_KEYWORDS
+                            ):
+                                break
+                            indexed_by.append(self.advance().value)
+                            self.skip_optional_separators()
                 occurs_node = OccursClauseNode(times=times, indexed_by=indexed_by)
             else:
                 self.error(f"Cláusula desconhecida na declaração de dados de '{name}': '{tok.value}'", tok)
@@ -1356,6 +1444,7 @@ class Parser:
             pic=pic_str,
             value=val_str,
             usage=usage_str,
+            redefines=redefines_str,
             occurs=occurs_node,
         )
 
@@ -1600,6 +1689,12 @@ class Parser:
                 return self.parse_initialize_stmt()
             case "CALL":
                 return self.parse_call_stmt()
+            case "UNSTRING":
+                return self.parse_unstring_stmt()
+            case "STRING":
+                return self.parse_string_stmt()
+            case "ALTER":
+                return self.parse_alter_stmt()
             case _:
                 self.error(f"Instrução inválida ou desconhecida na PROCEDURE DIVISION: '{tok.value}'", tok)
                 return None
@@ -1611,10 +1706,30 @@ class Parser:
         operands: list[ExprNode] = []
         no_advancing = False
 
-        while not self.at_end() and not self.is_statement_boundary():
+        while not self.at_end():
+            if self.match_word("AT") or self.match_word("LINE", "COLUMN", "COL"):
+                if self.match_word("AT"):
+                    self.advance()
+                if self.match_word("LINE"):
+                    self.advance()
+                    self.parse_operand("número da linha após AT LINE em DISPLAY")
+                if self.match_word("COLUMN", "COL"):
+                    self.advance()
+                    self.parse_operand("número da coluna após COLUMN em DISPLAY")
+                if self.match_word("LINE"):
+                    self.advance()
+                    self.parse_operand("número da linha em DISPLAY")
+                continue
+            if self.is_statement_boundary():
+                break
             if self.match_word("WITH", "NO", "ADVANCING"):
                 if self.match_word("WITH"):
                     self.advance()
+                if self.match_word("BLANK"):
+                    self.advance()
+                    if self.match_word("SCREEN", "LINE"):
+                        self.advance()
+                    continue
                 if self.match_word("NO"):
                     self.advance()
                 self.consume_word("ADVANCING", "Esperado 'ADVANCING' após 'WITH NO'")
@@ -1639,10 +1754,22 @@ class Parser:
     def parse_accept_stmt(self) -> AcceptStmt:
         start_tok = self.advance()  # ACCEPT
         target = self.parse_identifier_ref("variável de destino após ACCEPT")
-        return AcceptStmt(line=start_tok.line, col=start_tok.col, target=target)
+        from_source: str | None = None
+        if self.match_word("FROM"):
+            self.advance()  # FROM
+            parts: list[str] = []
+            if not self.at_end() and not self.is_statement_boundary():
+                src_tok = self.advance()
+                parts.append(src_tok.value)
+                if src_tok.value in ("DATE", "DAY") and self.match_word("YYYYMMDD", "YYYYDDD"):
+                    parts.append(self.advance().value)
+            from_source = " ".join(parts) if parts else None
+        return AcceptStmt(line=start_tok.line, col=start_tok.col, target=target, from_source=from_source)
 
     def parse_move_stmt(self) -> MoveStmt:
         start_tok = self.advance()  # MOVE
+        if self.match_word("CORRESPONDING", "CORR"):
+            self.advance()
         source = self.parse_operand("operando de origem após MOVE")
         self.consume_word("TO", "Esperado 'TO' após operando de origem em MOVE")
 
@@ -1749,6 +1876,12 @@ class Parser:
         mode = ""
         if self.match_word("PROGRAM", "SECTION", "PARAGRAPH"):
             mode = self.advance().value
+        elif self.match_word("PERFORM"):
+            self.advance()
+            mode = "PERFORM"
+            if self.match_word("CYCLE"):
+                self.advance()
+                mode = "PERFORM CYCLE"
         return ExitStmt(line=start_tok.line, col=start_tok.col, mode=mode)
 
     def parse_continue_stmt(self) -> ContinueStmt:
@@ -1805,7 +1938,7 @@ class Parser:
     def parse_call_stmt(self) -> CallStmt:
         start_tok = self.advance()  # CALL
         prog = self.parse_operand("nome do subprograma após CALL")
-        using_args: list[IdentifierRef] = []
+        using_args: list[ExprNode] = []
         if self.match_word("USING"):
             self.advance()  # USING
             while (
@@ -1818,14 +1951,175 @@ class Parser:
                 if self.match_word("REFERENCE", "CONTENT", "VALUE"):
                     self.advance()
                     continue
-                arg = self.parse_identifier_ref("parâmetro após CALL ... USING")
+                arg = self.parse_operand("parâmetro após CALL ... USING")
                 if arg is None:
                     break
                 using_args.append(arg)
                 self.skip_optional_separators()
+        returning: IdentifierRef | None = None
+        if self.match_word("RETURNING", "GIVING"):
+            self.advance()
+            returning = self.parse_identifier_ref("variável após RETURNING em CALL")
         if self.match_word("END-CALL"):
             self.advance()
-        return CallStmt(line=start_tok.line, col=start_tok.col, program=prog, using=using_args)
+        return CallStmt(
+            line=start_tok.line, col=start_tok.col, program=prog, using=using_args, returning=returning
+        )
+
+    def parse_unstring_stmt(self) -> UnstringStmt:
+        start_tok = self.advance()  # UNSTRING
+        source = self.parse_operand("operando de origem após UNSTRING")
+        delimiters: list[ExprNode] = []
+        if self.match_word("DELIMITED"):
+            self.advance()
+            if self.match_word("BY"):
+                self.advance()
+            while not self.at_end() and not self.is_statement_boundary() and not self.match_word("INTO"):
+                if self.match_word("ALL"):
+                    self.advance()
+                d = self.parse_operand("delimitador após DELIMITED BY em UNSTRING")
+                if d is None:
+                    break
+                delimiters.append(d)
+                if self.match_word("OR"):
+                    self.advance()
+                else:
+                    break
+        targets: list[IdentifierRef] = []
+        if self.consume_word("INTO", "Esperado 'INTO' na instrução UNSTRING"):
+            while (
+                not self.at_end()
+                and not self.is_statement_boundary()
+                and not self.match_word("WITH", "POINTER", "TALLYING", "ON", "NOT", "END-UNSTRING")
+            ):
+                t = self.parse_identifier_ref("variável de destino após INTO em UNSTRING")
+                if t is None:
+                    break
+                targets.append(t)
+                if self.match_word("DELIMITER"):
+                    self.advance()
+                    if self.match_word("IN"):
+                        self.advance()
+                    self.parse_identifier_ref("variável após DELIMITER IN")
+                if self.match_word("COUNT"):
+                    self.advance()
+                    if self.match_word("IN"):
+                        self.advance()
+                    self.parse_identifier_ref("variável após COUNT IN")
+                self.skip_optional_separators()
+        pointer: IdentifierRef | None = None
+        if self.match_word("WITH"):
+            self.advance()
+        if self.match_word("POINTER"):
+            self.advance()
+            pointer = self.parse_identifier_ref("variável após POINTER em UNSTRING")
+        tallying: IdentifierRef | None = None
+        if self.match_word("TALLYING"):
+            self.advance()
+            if self.match_word("IN"):
+                self.advance()
+            tallying = self.parse_identifier_ref("variável após TALLYING em UNSTRING")
+        on_ovf: list[StatementNode] = []
+        not_on_ovf: list[StatementNode] = []
+        if self.match_word("ON") and self.peek(1) and self.peek(1).value == "OVERFLOW":
+            self.advance()
+            self.advance()
+            on_ovf = self.parse_statement_list_until("NOT", "END-UNSTRING")
+        elif self.match_word("OVERFLOW"):
+            self.advance()
+            on_ovf = self.parse_statement_list_until("NOT", "END-UNSTRING")
+        if self.match_word("NOT") and self.peek(1) and self.peek(1).value in ("ON", "OVERFLOW"):
+            self.advance()
+            if self.match_word("ON"):
+                self.advance()
+            if self.match_word("OVERFLOW"):
+                self.advance()
+            not_on_ovf = self.parse_statement_list_until("END-UNSTRING")
+        if self.match_word("END-UNSTRING"):
+            self.advance()
+        return UnstringStmt(
+            line=start_tok.line,
+            col=start_tok.col,
+            source=source,
+            delimiters=delimiters,
+            targets=targets,
+            pointer=pointer,
+            tallying=tallying,
+            on_overflow=on_ovf,
+            not_on_overflow=not_on_ovf,
+        )
+
+    def parse_string_stmt(self) -> StringStmt:
+        start_tok = self.advance()  # STRING
+        sources: list[ExprNode] = []
+        while (
+            not self.at_end()
+            and not self.is_statement_boundary()
+            and not self.match_word("INTO", "END-STRING")
+        ):
+            if self.match_word("DELIMITED"):
+                self.advance()
+                if self.match_word("BY"):
+                    self.advance()
+                if self.match_word("SIZE"):
+                    self.advance()
+                else:
+                    self.parse_operand("delimitador após DELIMITED BY em STRING")
+                continue
+            op = self.parse_operand("operando em STRING")
+            if op is None:
+                break
+            sources.append(op)
+            self.skip_optional_separators()
+        into_ref: IdentifierRef | None = None
+        if self.consume_word("INTO", "Esperado 'INTO' na instrução STRING"):
+            into_ref = self.parse_identifier_ref("destino após INTO em STRING")
+        pointer: IdentifierRef | None = None
+        if self.match_word("WITH"):
+            self.advance()
+        if self.match_word("POINTER"):
+            self.advance()
+            pointer = self.parse_identifier_ref("variável após POINTER em STRING")
+        on_ovf: list[StatementNode] = []
+        not_on_ovf: list[StatementNode] = []
+        if self.match_word("ON") and self.peek(1) and self.peek(1).value == "OVERFLOW":
+            self.advance()
+            self.advance()
+            on_ovf = self.parse_statement_list_until("NOT", "END-STRING")
+        elif self.match_word("OVERFLOW"):
+            self.advance()
+            on_ovf = self.parse_statement_list_until("NOT", "END-STRING")
+        if self.match_word("NOT") and self.peek(1) and self.peek(1).value in ("ON", "OVERFLOW"):
+            self.advance()
+            if self.match_word("ON"):
+                self.advance()
+            if self.match_word("OVERFLOW"):
+                self.advance()
+            not_on_ovf = self.parse_statement_list_until("END-STRING")
+        if self.match_word("END-STRING"):
+            self.advance()
+        return StringStmt(
+            line=start_tok.line,
+            col=start_tok.col,
+            sources=sources,
+            into=into_ref,
+            pointer=pointer,
+            on_overflow=on_ovf,
+            not_on_overflow=not_on_ovf,
+        )
+
+    def parse_alter_stmt(self) -> AlterStmt:
+        start_tok = self.advance()  # ALTER
+        src_tok = self.consume_identifier("parágrafo de origem após ALTER")
+        src_name = src_tok.value if src_tok else "<DESCONHECIDO>"
+        self.consume_word("TO", "Esperado 'TO' na instrução ALTER")
+        if self.match_word("PROCEED"):
+            self.advance()
+            if self.match_word("TO"):
+                self.advance()
+        dst_tok = self.consume_identifier("parágrafo de destino em ALTER")
+        dst_name = dst_tok.value if dst_tok else "<DESCONHECIDO>"
+        return AlterStmt(line=start_tok.line, col=start_tok.col, source_para=src_name, target_para=dst_name)
 
     def parse_stop_stmt(self) -> StopRunStmt:
         start_tok = self.advance()  # STOP
@@ -2446,7 +2740,13 @@ class Parser:
         else:
             self.error("Esperado 'TO', 'UP BY' ou 'DOWN BY' na instrução SET", self.current())
 
-        val = self.parse_operand("valor após TO/BY em SET")
+        if self.match_word("TRUE", "FALSE"):
+            btok = self.advance()
+            val: ExprNode | None = LiteralNode(
+                line=btok.line, col=btok.col, literal_type="BOOLEAN", value=btok.value
+            )
+        else:
+            val = self.parse_operand("valor após TO/BY em SET")
         return SetStmt(line=start_tok.line, col=start_tok.col, targets=targets, mode=mode, value=val)
 
     def parse_inspect_stmt(self) -> InspectStmt:

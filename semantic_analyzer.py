@@ -20,6 +20,7 @@ from lexer import (
 from parser import (
     AcceptStmt,
     AddStmt,
+    AlterStmt,
     BinaryExprNode,
     CallStmt,
     ClassConditionNode,
@@ -61,8 +62,10 @@ from parser import (
     StartStmt,
     StatementNode,
     StopRunStmt,
+    StringStmt,
     SubtractStmt,
     UnaryExprNode,
+    UnstringStmt,
     WriteStmt,
     parse,
 )
@@ -271,6 +274,9 @@ class SemanticAnalyzer:
             if item.value is not None:
                 self._check_initial_value_compatibility(entry, item.value)
 
+        if item.redefines is not None:
+            self.referenced_names.add(item.redefines)
+
         # Registra índices implícitos declarados em OCCURS ... INDEXED BY
         if item.occurs is not None:
             for idx_name in item.occurs.indexed_by:
@@ -305,6 +311,8 @@ class SemanticAnalyzer:
 
     def _check_initial_value_compatibility(self, entry: SymbolEntry, val: str) -> None:
         val_upper = val.upper()
+        if val_upper.startswith("ALL"):
+            return
         is_num_lit = bool(number_regex.match(val))
         is_zero_const = val_upper in ("ZERO", "ZEROS", "ZEROES")
         is_space_const = val_upper in ("SPACE", "SPACES")
@@ -661,7 +669,42 @@ class SemanticAnalyzer:
         elif isinstance(stmt, CallStmt):
             self._check_expression(stmt.program)
             for arg in stmt.using:
-                self.resolve_identifier(arg)
+                self._check_expression(arg)
+            if stmt.returning is not None:
+                self.resolve_identifier(stmt.returning)
+        elif isinstance(stmt, UnstringStmt):
+            self._check_expression(stmt.source)
+            for d in stmt.delimiters:
+                self._check_expression(d)
+            for t in stmt.targets:
+                self.resolve_identifier(t)
+            if stmt.pointer is not None:
+                self.resolve_identifier(stmt.pointer)
+            if stmt.tallying is not None:
+                self.resolve_identifier(stmt.tallying)
+            for s in stmt.on_overflow:
+                self._analyze_statement(s)
+            for s in stmt.not_on_overflow:
+                self._analyze_statement(s)
+        elif isinstance(stmt, StringStmt):
+            for src in stmt.sources:
+                self._check_expression(src)
+            if stmt.into is not None:
+                self.resolve_identifier(stmt.into)
+            if stmt.pointer is not None:
+                self.resolve_identifier(stmt.pointer)
+            for s in stmt.on_overflow:
+                self._analyze_statement(s)
+            for s in stmt.not_on_overflow:
+                self._analyze_statement(s)
+        elif isinstance(stmt, AlterStmt):
+            for pname in (stmt.source_para, stmt.target_para):
+                if pname not in ("<DESCONHECIDO>", "<ANONIMO>") and pname not in self.procedures:
+                    self.add_error(
+                        stmt.line,
+                        stmt.col,
+                        f"Destino de controle inválido: parágrafo '{pname}' referenciado em ALTER não foi declarado na PROCEDURE DIVISION",
+                    )
         elif isinstance(stmt, (StopRunStmt, ExitStmt, ContinueStmt, GobackStmt)):
             pass
 

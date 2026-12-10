@@ -23,12 +23,12 @@ class CompileError(NamedTuple):
 
 user_identifier_regex = re.compile(r"""
 ^
-  (?=[A-Z0-9\-]*[A-Z])  # Exige ao menos uma letra em algum ponto da palavra
-  [A-Z0-9]        # Começa com um ou mais caracteres alfanuméricos
+  (?=[A-Z0-9\-_]*[A-Z])  # Exige ao menos uma letra em algum ponto da palavra
+  [A-Z0-9]        # Começa com um caractere alfanumérico
   (
-    [A-Z0-9\-]*   # Mas pode ter um hífen depois do primeiro
+    [A-Z0-9\-_]*  # Pode conter hífen ou underscore no interior (COBOL 2002 / GnuCOBOL)
     [A-Z0-9]
-  )?              # E obriga a fechar com um alfanumérico (sem o hífen)
+  )?              # E obriga a fechar com um alfanumérico (sem hífen ou underscore)
 $
 """, re.VERBOSE)
 
@@ -36,7 +36,7 @@ number_regex = re.compile(r"""
 ^
   (-|\+)?
   [0-9]+
-  (\.[0-9]+)?     # Ponto decimal apenas interno (obrigatoriamente seguido de dígitos)
+  ([.,][0-9]+)?    # Ponto ou vírgula decimal interno (DECIMAL-POINT IS COMMA)
 $
 """, re.VERBOSE)
 
@@ -220,6 +220,10 @@ def make_token_stream(source_file: list[str], debugging_mode: bool = False) -> t
                 i += 1
                 continue
 
+            # Comentário inline flutuante (COBOL 2002 / GnuCOBOL): '*>' ignora o restante da linha
+            if char == "*" and i + 1 < 72 and line[i + 1] == ">":
+                break
+
             # Início de um Literal Alfanumérico
             if char in ("'", '"'):
                 in_string_literal = True
@@ -238,6 +242,18 @@ def make_token_stream(source_file: list[str], debugging_mode: bool = False) -> t
                 i += 1
                 continue
 
+            # Operadores relacionais sem espaço adjacente (ex: <=12, >=0, =1) fora de PIC
+            if not expect_pic_string and char in ("<", ">", "="):
+                if i + 1 < 72 and line[i : i + 2] in ("<=", ">="):
+                    op_str = line[i : i + 2]
+                    token_stream.append(Token(line_number, col_actual, area, match_token(op_str), op_str))
+                    i += 2
+                    continue
+                if not (i + 1 < 72 and line[i : i + 2] == "=="):
+                    token_stream.append(Token(line_number, col_actual, area, match_token(char), char))
+                    i += 1
+                    continue
+
             # Consumo de Palavra (Keywords, Identifiers, Numbers)
             # Lê todos os caracteres até encontrar um espaço ou delimitador
             start_i = i
@@ -248,8 +264,18 @@ def make_token_stream(source_file: list[str], debugging_mode: bool = False) -> t
                     word += line[i]
                     i += 1
             else:
-                while i < 72 and not line[i].isspace() and line[i] not in WORD_DELIMITERS:
-                    word += line[i]
+                while i < 72 and not line[i].isspace():
+                    ch = line[i]
+                    # Vírgula decimal (DECIMAL-POINT IS COMMA): dígitos seguidos de ',' e dígito sem espaço
+                    if ch == "," and word and (word.isdigit() or (word[0] in "+-" and len(word) > 1 and word[1:].isdigit())) and i + 1 < 72 and line[i + 1].isdigit():
+                        word += ch
+                        i += 1
+                        continue
+                    if ch in WORD_DELIMITERS or ch in ("<", ">", "="):
+                        break
+                    if ch == "*" and i + 1 < 72 and line[i + 1] == ">":
+                        break
+                    word += ch
                     i += 1
 
             # COBOL não diferencia maiúsculas de minúsculas fora dos literais
