@@ -1,3 +1,4 @@
+#! /usr/bin/python3
 # Integrantes do grupo 9:
 #   Thiago Costa    - Nº USP 14609529
 #   Oliver Kuramae  - Nº USP 14601326
